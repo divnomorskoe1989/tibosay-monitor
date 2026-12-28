@@ -1,4 +1,5 @@
 name: TiboSay reset monitor
+run-name: TiboSay reset monitor · ${{ inputs.origin || github.event_name }}
 on:
   push:
     branches: [main]
@@ -9,6 +10,12 @@ on:
     - cron: '37 * * * *'
     - cron: '52 * * * *'
   workflow_dispatch:
+    inputs:
+      origin:
+        description: Trigger label
+        type: choice
+        options: [manual, github-timer, railway]
+        default: manual
 permissions:
   contents: write
 concurrency:

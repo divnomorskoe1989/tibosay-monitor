@@ -56,10 +56,12 @@ jobs:
           fi
 
           dispatch() {
-            gh api --method POST "$base/actions/workflows/$1/dispatches" -f ref=main \
+            local workflow=$1
+            shift
+            gh api --method POST "$base/actions/workflows/$workflow/dispatches" -f ref=main "$@" \
               -H 'X-GitHub-Api-Version: 2026-03-10' --jq '.html_url // empty'
           }
-          poll=$(dispatch tibosay.yml)
+          poll=$(dispatch tibosay.yml -f 'inputs[origin]=github-timer')
           echo "Monitor requested after ${elapsed}s. $poll" | tee -a "$GITHUB_STEP_SUMMARY"
           # Concurrency permits a single waiting timer. Native cron also starts it if interrupted.
           next=$(dispatch tibosay-clock.yml)
