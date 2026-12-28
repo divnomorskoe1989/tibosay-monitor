@@ -6,15 +6,19 @@ import os
 import re
 import sys
 import tempfile
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.error import HTTPError, URLError
+from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 API = "https://tibosay.com/api/codex/v1/status"
+HISTORY = "https://tibosay.com/api/codex/v1/resets"
 SITE = "https://tibosay.com/"
 MSK = timezone(timedelta(hours=3))
 THRESHOLD = 80
+FIRST_LOOKBACK = timedelta(hours=12)
 
 
 def utc(value):
@@ -55,10 +59,44 @@ def json_request(req):
         raise RuntimeError("Network error or invalid JSON") from None
 
 
-def fetch():
-    return json_request(Request(API, headers={
-        "Accept": "application/json", "User-Agent": "Personal-TiboSay-Monitor/1.0"
-    }))
+def fetch(url=API):
+    request = Request(url, headers={
+        "Accept": "application/json", "User-Agent": "Personal-TiboSay-Monitor/2.0"
+    })
+    # Retry only idempotent API reads, never a Telegram POST with unknown outcome.
+    for delay in (1, 3, None):
+        try:
+            return json_request(request)
+        except RuntimeError:
+            if delay is None:
+                raise
+            time.sleep(delay)
+
+
+def fetch_history(since):
+    """Read newest-first pages until a record predates the recovery window."""
+    records, cursors = [], set()
+    query = {"limit": 20}
+    for _ in range(5):
+        payload = fetch(HISTORY + "?" + urlencode(query))
+        page = payload.get("data") if isinstance(payload, dict) else None
+        if not isinstance(page, list) or not all(isinstance(r, dict) for r in page):
+            raise ValueError("Invalid history page")
+        dates = [utc(r.get("announced_at")) for r in page]
+        if None in dates:
+            raise ValueError("Invalid history timestamp")
+        records.extend(page)
+        pagination = payload.get("pagination")
+        if not isinstance(pagination, dict) or type(pagination.get("has_more")) is not bool:
+            raise ValueError("Invalid history pagination")
+        if not pagination["has_more"] or (dates and min(dates) < since):
+            return records
+        cursor = pagination.get("next_cursor")
+        if not isinstance(cursor, str) or not cursor or cursor in cursors:
+            raise ValueError("Invalid history cursor")
+        query["cursor"] = cursor
+        cursors.add(cursor)
+    raise ValueError("Too many history pages")
 
 
 def send_telegram(message):
@@ -80,8 +118,11 @@ def load_state(path):
     if not path.exists():
         return {"version": 1, "initialized": False, "seen": [], "last_regular": None}
     state = json.loads(path.read_text(encoding="utf-8"))
-    if (state.get("version") != 1 or not isinstance(state.get("seen"), list)
+    if (not isinstance(state, dict) or state.get("version") != 1
+            or not isinstance(state.get("seen"), list)
             or not isinstance(state.get("initialized"), bool)
+            or any(k in state and not utc(state[k])
+                   for k in ("monitor_from", "history_from", "last_regular_at"))
             or any(not isinstance(x, str) for x in state["seen"])):
         raise ValueError("Unsupported or damaged state")
     return state
@@ -97,8 +138,41 @@ def save_state(path, state):
     os.replace(temp, path)
 
 
-def inspect(payload, state, now):
-    """Return candidate alerts. Mutates only the baseline and last regular cycle."""
+def recovery_start(state, now):
+    return utc(state.get("history_from")) or utc(state.get("monitor_from")) or now - FIRST_LOOKBACK
+
+
+def execution_events(latest, history, state, now):
+    """Process missed cycles chronologically, even if a banked credit is latest."""
+    since = recovery_start(state, now)
+    state.setdefault("monitor_from", since.isoformat())
+    records = []
+    for record in [*history, latest]:
+        if not record or record.get("reset_type") != "regular" or record.get("status") != "executed":
+            continue
+        when = utc(record.get("announced_at"))
+        if not when or when > now + timedelta(minutes=5):
+            raise ValueError("Invalid execution timestamp")
+        records.append((when, record_id(record), record))
+    events = []
+    for when, cycle, record in sorted(records, key=lambda row: row[0]):
+        previous = utc(state.get("last_regular_at"))
+        if not previous or when >= previous:
+            state["last_regular"] = cycle
+            state["last_regular_at"] = when.isoformat()
+        if when < since:
+            continue
+        delayed = "Уведомление с задержкой. " if now - when >= timedelta(hours=1) else ""
+        events.append(("executed:" + cycle, f"✅ Codex: сброс зафиксирован TiboSay\n"
+                       f"{delayed}Сообщение от {msk(when)}\n"
+                       f"Это массовый сброс по классификации сервиса. "
+                       f"Для конкретного аккаунта результат может отличаться.\n"
+                       f"Источник: {source(record)}"))
+    return events
+
+
+def inspect(payload, state, now, history=()):
+    """Find candidate alerts. Only a confirmed send may add a key to seen."""
     data = payload.get("data") if isinstance(payload, dict) else None
     if not isinstance(data, dict) or not isinstance(data.get("oracle"), dict):
         raise ValueError("Unexpected TiboSay schema: data.oracle missing")
@@ -109,23 +183,7 @@ def inspect(payload, state, now):
     oracle = data["oracle"]
     if any(v is not None and not isinstance(v, dict) for v in (latest, scheduled)):
         raise ValueError("Unexpected reset record")
-    events = []
-    first = not state["initialized"]
-    if latest and latest.get("reset_type") == "regular" and latest.get("status") == "executed":
-        cycle = record_id(latest)
-        key = "executed:" + cycle
-        when = utc(latest.get("announced_at"))
-        if not when:
-            raise ValueError("Invalid execution timestamp")
-        state["last_regular"] = cycle
-        if first:
-            # No stale retrospective notification on the initial run.
-            state["seen"].append(key)
-        else:
-            events.append((key, f"✅ Codex: сброс зафиксирован TiboSay\n"
-                           f"Сообщение: {msk(when)}\n"
-                           f"Это массовый сброс по классификации сервиса; не гарантия для каждого аккаунта.\n"
-                           f"Источник: {source(latest)}"))
+    events = execution_events(latest, history, state, now)
     state["initialized"] = True
 
     if scheduled and scheduled.get("reset_type") == "regular" and scheduled.get("status") == "scheduled":
@@ -165,9 +223,9 @@ def inspect(payload, state, now):
     return events
 
 
-def run(payload, path, now, sender=send_telegram, dry_run=False):
+def run(payload, path, now, sender=send_telegram, dry_run=False, history=None):
     state = load_state(path)
-    events = inspect(payload, state, now)
+    events = inspect(payload, state, now, history or ())
     seen = set(state["seen"])
     sent = 0
     # Persist baseline before delivery; a failed delivery is not marked as sent.
@@ -185,7 +243,32 @@ def run(payload, path, now, sender=send_telegram, dry_run=False):
             save_state(path, state)
         seen.add(key)
         sent += 1
+    if not dry_run and history is not None:
+        # Advance only after a complete history scan and all confirmed deliveries.
+        # Re-read at least the previous UTC day for late records and API cache skew.
+        overlap = now.replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=1)
+        next_start = max(recovery_start(state, now), overlap).isoformat()
+        if state.get("history_from") != next_start:
+            state["history_from"] = next_start
+            save_state(path, state)
     print(f"{'Would send' if dry_run else 'Sent'}: {sent}")
+    return sent
+
+
+def poll(path, now, sender=send_telegram, dry_run=False):
+    state = load_state(path)
+    payload = fetch()
+    history = None
+    try:
+        history = fetch_history(recovery_start(state, now))
+        print(f"TiboSay history OK: {len(history)} records")
+    except (RuntimeError, ValueError):
+        print("::warning::History unavailable. Checking live status without advancing history.",
+              file=sys.stderr)
+    sent = run(payload, path, now, sender=sender, dry_run=dry_run, history=history)
+    print(f"TiboSay status OK: {msk(now)}")
+    if history is None:
+        raise RuntimeError("History check failed. Retry on next poll.")
     return sent
 
 
@@ -200,8 +283,11 @@ def main():
         now = utc(args.now) if args.now else datetime.now(timezone.utc)
         if now is None:
             raise ValueError("Invalid --now")
-        payload = json.loads(args.fixture.read_text(encoding="utf-8")) if args.fixture else fetch()
-        run(payload, args.state, now, dry_run=args.dry_run)
+        if args.fixture:
+            payload = json.loads(args.fixture.read_text(encoding="utf-8"))
+            run(payload, args.state, now, dry_run=args.dry_run)
+        else:
+            poll(args.state, now, dry_run=args.dry_run)
     except (ValueError, RuntimeError, OSError, TypeError, AttributeError) as exc:
         # Keep error logs clear of secrets and untrusted response bodies.
         detail = f": {exc}" if isinstance(exc, RuntimeError) else ""
