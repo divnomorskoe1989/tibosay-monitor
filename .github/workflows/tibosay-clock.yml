@@ -1,0 +1,66 @@
+name: TiboSay 15-minute timer
+
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/tibosay-clock.yml']
+  workflow_dispatch:
+  # Recover the timer after runner/API failures. Independent of the monitor's own cron.
+  schedule:
+    - cron: '11 */2 * * *'
+
+concurrency:
+  group: tibosay-15min-clock
+  cancel-in-progress: false
+
+permissions:
+  actions: write
+
+jobs:
+  tick:
+    if: github.ref == 'refs/heads/main' && !github.event.repository.private && !github.event.repository.fork
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    # GitHub holds the job outside a runner. No deployment, checkout or bot credentials.
+    environment:
+      name: tibosay-15min
+      deployment: false
+    steps:
+      - name: Verify the wait rule before dispatching one poll and one successor
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          base="repos/$GITHUB_REPOSITORY"
+          config=$(gh api "$base/environments/tibosay-15min")
+          minutes=$(jq -r '[.protection_rules[]? | select(.type == "wait_timer") | .wait_timer][0] // 0' <<<"$config")
+          id=$(jq -r '.id' <<<"$config")
+          if [[ "$minutes" != 15 ]]; then
+            echo "::notice::Timer inactive. Set Wait timer to 15 at $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/settings/environments/$id/edit"
+            echo "Timer disabled. Wait timer is $minutes min. GitHub cron remains active." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          # A bypass, rerun or newly configured rule must never cause a fast dispatch loop.
+          start=$(gh api "$base/actions/runs/$GITHUB_RUN_ID" --jq .created_at)
+          elapsed=$(( $(date -u +%s) - $(date -ud "$start" +%s) ))
+          if (( GITHUB_RUN_ATTEMPT != 1 || elapsed < 890 )); then
+            echo "::warning::Timer did not wait for a full interval. No dispatch."
+            exit 0
+          fi
+          state=$(gh api "$base/actions/workflows/tibosay.yml" --jq .state)
+          if [[ "$state" != active ]]; then
+            echo "::notice::The monitor is disabled. No dispatch."
+            exit 0
+          fi
+
+          dispatch() {
+            gh api --method POST "$base/actions/workflows/$1/dispatches" -f ref=main \
+              -H 'X-GitHub-Api-Version: 2026-03-10' --jq '.html_url // empty'
+          }
+          poll=$(dispatch tibosay.yml)
+          echo "Monitor requested after ${elapsed}s. $poll" | tee -a "$GITHUB_STEP_SUMMARY"
+          # Concurrency permits a single waiting timer. Native cron also starts it if interrupted.
+          next=$(dispatch tibosay-clock.yml)
+          echo "Next timer requested. $next" | tee -a "$GITHUB_STEP_SUMMARY"
