@@ -1,13 +1,14 @@
 {
   "history_from": "2026-12-28T00:00:00+00:00",
   "initialized": true,
-  "last_regular": "2137338978378641753",
-  "last_regular_at": "2026-12-28T00:04:56+00:00",
+  "last_regular": "observed-2137685978311720999",
+  "last_regular_at": "2026-12-29T00:00:00+00:00",
   "monitor_from": "2026-12-27T23:00:04+00:00",
   "seen": [
     "executed:2137338978378641753",
     "scheduled:2026-12-29T00:00:00+00:00",
-    "scheduled:2026-12-30T08:00:00+00:00"
+    "scheduled:2026-12-30T08:00:00+00:00",
+    "executed:observed-2137685978311720999"
   ],
   "version": 1
 }
